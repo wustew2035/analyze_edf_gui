@@ -32,6 +32,9 @@ Recommended run from this project:
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
+from datetime import datetime, timezone
 import sys
 import traceback
 from dataclasses import dataclass, asdict
@@ -71,6 +74,83 @@ except ImportError as exc:  # handled in Step 5c
     SCIPY_IMPORT_ERROR = exc
 else:
     SCIPY_IMPORT_ERROR = None
+
+
+
+def export_raw_segments(raw, channels, events, source_path, output_parent, analysis_mode):
+    """Save unprocessed selected channels in separate double-precision FIF files.
+
+    Windows are half-open [start, stop) in seconds from recording start. Samples
+    are included iff their timestamps lie in that interval. FIF retains MNE's
+    first_samp / measurement-time convention; the manifest maps to source samples.
+    """
+    if not channels or any(ch not in raw.ch_names for ch in channels):
+        raise ValueError("Select valid channels in section 1 first.")
+    if not events:
+        raise ValueError("No segments selected.")
+    sfreq = float(raw.info["sfreq"])
+    duration = raw.n_times / sfreq
+    planned = []
+    for label, onset, window in events:
+        start, stop = float(onset + window[0]), float(onset + window[1])
+        if not np.all(np.isfinite([onset, *window, start, stop])):
+            raise ValueError(f"{label}: window times must be finite.")
+        if start < 0 or stop > duration or stop <= start:
+            raise ValueError(
+                f"{label}: requested {start:g}–{stop:g} s; recording bounds are "
+                f"0–{duration:g} s. Adjust the window; export does not clip it."
+            )
+        # Tiny tolerance prevents floating-point noise at exact sample boundaries.
+        first = max(0, int(np.ceil(start * sfreq - 1e-9)))
+        stop_sample = min(int(raw.n_times), int(np.ceil(stop * sfreq - 1e-9)))
+        if stop_sample <= first:
+            raise ValueError(f"{label}: window contains no samples.")
+        planned.append((label, onset, window, start, stop, first, stop_sample))
+
+    manifest = {
+        "schema_version": 1,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "source_edf": str(Path(source_path).resolve()),
+        "analysis_mode": analysis_mode,
+        "channels": list(channels),
+        "sampling_frequency_hz": sfreq,
+        "source_n_samples": int(raw.n_times),
+        "source_first_samp": int(raw.first_samp),
+        "processing": "None: no GUI bandpass, notch, RMS, rectification, or resampling.",
+        "data_note": "MNE-decoded EDF samples, in MNE channel units (volts for voltage channels). "
+                     "Not the original EDF integer encoding. FIF uses double precision.",
+        "window_convention": "[start, stop); source sample indices are zero-based relative to EDF start.",
+        "fif_time_note": "FIF preserves measurement time, first_samp and cropped annotations. "
+                         "segment.times starts at zero; use manifest for source-relative timing.",
+        "segments": [],
+    }
+    # A unique directory prevents overwriting previous exports. Remove incomplete
+    # exports on failure so they cannot be mistaken for a successful batch.
+    destination = Path(tempfile.mkdtemp(prefix="raw_segments_", dir=output_parent))
+    try:
+        for number, (label, onset, window, start, stop, first, end) in enumerate(planned, 1):
+            filename = f"segment_{number:03d}_raw.fif"
+            segment = raw.copy().crop(
+                tmin=first / sfreq, tmax=(end - 1) / sfreq
+            ).pick(list(channels))
+            segment.save(str(destination / filename), fmt="double", overwrite=False, verbose="ERROR")
+            manifest["segments"].append({
+                "file": filename, "label": label,
+                "anchor_onset_s": float(onset),
+                "relative_window_s": [float(x) for x in window],
+                "requested_start_s": start, "requested_stop_s_exclusive": stop,
+                "source_start_sample": first, "source_stop_sample_exclusive": end,
+                "first_sample_time_s": first / sfreq,
+                "last_sample_time_s": (end - 1) / sfreq,
+                "n_samples": end - first, "fif_first_samp": int(segment.first_samp),
+            })
+        (destination / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+    except Exception:
+        shutil.rmtree(destination)
+        raise
+    return destination
 
 
 @dataclass
@@ -244,6 +324,15 @@ class EDFAnalysisSetupGUI:
         )
         self.stim_frame.pack(fill=tk.BOTH, expand=True, pady=5)
         self._build_stimulation_section(self.stim_frame)
+
+        export_frame = ttk.LabelFrame(outer, text="Export selected raw segments", padding=10)
+        export_frame.pack(fill=tk.X, pady=5)
+        ttk.Button(export_frame, text="Export raw segments (FIF)...",
+                   command=self.export_selected_raw_segments).pack(anchor=tk.W)
+        ttk.Label(export_frame, wraplength=880,
+                  text="Uses channels in section 1 and windows in sections 3/4, as enabled in section 2. "
+                       "One unfiltered FIF per segment plus a timing manifest; no GUI signal processing. "
+                       "Windows must lie entirely within the recording.").pack(anchor=tk.W, pady=(4, 0))
 
         self.analysis_frame = ttk.LabelFrame(outer, text="5a. RMS amplitude analysis", padding=10)
         self.analysis_frame.pack(fill=tk.X, pady=5)
@@ -869,6 +958,38 @@ class EDFAnalysisSetupGUI:
                     label=desc if occurrences[desc]==1 else f"{desc}_{occurrences[desc]}"
                     events.append((label,onset,window))
         return events
+
+    def export_selected_raw_segments(self) -> None:
+        """Export selected source tracings independently of analysis settings."""
+        if self.raw is None:
+            messagebox.showwarning("No EDF", "Load an EDF file first.")
+            return
+        if not self.selected_channels:
+            messagebox.showwarning("No channels", "Select channels in section 1 first.")
+            return
+        events = self._analysis_events()
+        if not events:
+            return
+        parent = filedialog.askdirectory(title="Choose parent folder for raw segment export", parent=self.root)
+        if not parent:
+            return
+        self.status.set("Exporting raw segments...")
+        self.root.update_idletasks()
+        try:
+            destination = export_raw_segments(
+                self.raw, self.selected_channels, events, self.edf_path,
+                parent, self.analysis_mode.get(),
+            )
+        except Exception as exc:
+            self.status.set("Raw segment export failed")
+            messagebox.showerror("Raw export failed", str(exc))
+            return
+        self.status.set(f"Exported {len(events)} raw segment(s): {destination}")
+        messagebox.showinfo(
+            "Raw export complete",
+            f"Saved {len(events)} unprocessed segment(s) and manifest.json to:\n{destination}\n\n"
+            "Read each file with mne.io.read_raw_fif(path, preload=True).",
+        )
 
     def _require_two_emg_channels(self) -> list[str] | None:
         if self.raw is None:
