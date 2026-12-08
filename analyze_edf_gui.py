@@ -425,6 +425,26 @@ class EDFAnalysisSetupGUI:
             raise ValueError("The end annotation must occur after the start annotation.")
         return start, (0.0, stop-start), f"{first[2]} → {second[2]}"
 
+    def _confirm_annotation_pair_names(self, pairs: list[tuple[int, int]]) -> bool:
+        """Warn about unexpected boundary prefixes without forbidding custom labels."""
+        unexpected = []
+        for a, b in pairs:
+            first = self._get_annotation_by_index(a)[2]
+            second = self._get_annotation_by_index(b)[2]
+            if not (first.lstrip().casefold().startswith("start")
+                    and second.lstrip().casefold().startswith("stop")):
+                unexpected.append(f"#{a} {first!r} → #{b} {second!r}")
+        if not unexpected:
+            return True
+        return messagebox.askyesno(
+            "Annotation pair name warning",
+            "Expected the first annotation name to begin with 'start' and the "
+            "second to begin with 'stop' (case-insensitive).\n\n"
+            "These pairs do not match:\n" + "\n".join(unexpected)
+            + "\n\nUse these pairs anyway? Choose No to keep the previous selection.",
+            icon="warning", default="no",
+        )
+
     def choose_baseline_pair(self) -> None:
         selected=self._choose_annotations_dialog("Choose baseline boundary pair", "Select exactly two annotations in chronological order (start then end):", True, self.baseline_pair_indices)
         if selected is not None:
@@ -432,6 +452,7 @@ class EDFAnalysisSetupGUI:
                 messagebox.showwarning("Choose a pair", "Select exactly two annotations."); return
             try: self._annotation_pair_window(tuple(selected))
             except ValueError as exc: messagebox.showerror("Invalid pair", str(exc)); return
+            if not self._confirm_annotation_pair_names([tuple(selected)]): return
             self.baseline_pair_indices=selected
             self.baseline_pair_display.set(" → ".join(f"#{i} {self._get_annotation_by_index(i)[2]}" for i in selected))
 
@@ -444,6 +465,7 @@ class EDFAnalysisSetupGUI:
         try:
             for pair in pairs: self._annotation_pair_window(pair)
         except ValueError as exc: messagebox.showerror("Invalid pair", str(exc)); return
+        if not self._confirm_annotation_pair_names(pairs): return
         self.stim_pair_indices=pairs
         self.stim_pair_display.set("; ".join(f"#{a} {self._get_annotation_by_index(a)[2]} → #{b} {self._get_annotation_by_index(b)[2]}" for a,b in pairs))
 
