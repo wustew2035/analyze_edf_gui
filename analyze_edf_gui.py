@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Interactive EDF analysis setup GUI.
+Interactive EDF/FIF analysis setup GUI.
 
 Change log:
 - 2026-09-17: Added Step 5b for exactly two surface-EMG channels: session-wide
@@ -14,7 +14,7 @@ Change log:
   more selected bandpass-filtered channels.
 
 Current scope:
-1. Open a file chooser to select an EDF file.
+1. Open a file chooser to select an EDF or FIF file (including .fif.gz).
 2. Open a second GUI with four setup subparts:
    - Channel + bandpass filter limits
    - Analysis type: baseline, stimulation, or both
@@ -77,6 +77,22 @@ else:
 
 
 
+def read_raw_recording(path: str):
+    """Open EDF or FIF lazily; MNE follows linked FIF parts automatically.
+
+    For split FIF recordings select the first file and keep all parts together.
+    Missing parts are errors rather than silently loading an incomplete recording.
+    """
+    name = str(path).lower()
+    if name.endswith((".fif", ".fif.gz")):
+        return mne.io.read_raw_fif(
+            path, preload=False, on_split_missing="raise", verbose="ERROR"
+        )
+    if name.endswith(".edf"):
+        return mne.io.read_raw_edf(path, preload=False, verbose="ERROR")
+    raise ValueError("Unsupported recording format. Choose .edf, .fif, or .fif.gz.")
+
+
 def export_raw_segments(raw, channels, events, source_path, output_parent, analysis_mode):
     """Save unprocessed selected channels in separate double-precision FIF files.
 
@@ -117,9 +133,9 @@ def export_raw_segments(raw, channels, events, source_path, output_parent, analy
         "source_n_samples": int(raw.n_times),
         "source_first_samp": int(raw.first_samp),
         "processing": "None: no GUI bandpass, notch, RMS, rectification, or resampling.",
-        "data_note": "MNE-decoded EDF samples, in MNE channel units (volts for voltage channels). "
-                     "Not the original EDF integer encoding. FIF uses double precision.",
-        "window_convention": "[start, stop); source sample indices are zero-based relative to EDF start.",
+        "data_note": "MNE-decoded source samples, in MNE channel units (volts for voltage channels). "
+                     "Not the original source file encoding. FIF uses double precision.",
+        "window_convention": "[start, stop); source sample indices are zero-based relative to recording start.",
         "fif_time_note": "FIF preserves measurement time, first_samp and cropped annotations. "
                          "segment.times starts at zero; use manifest for source-relative timing.",
         "segments": [],
@@ -155,7 +171,7 @@ def export_raw_segments(raw, channels, events, source_path, output_parent, analy
 
 @dataclass
 class AnalysisConfig:
-    edf_path: str
+    edf_path: str  # Legacy JSON key; contains the EDF or FIF source path.
     channels: list[str]
     bandpass_low_hz: float
     bandpass_high_hz: float
@@ -171,7 +187,7 @@ class AnalysisConfig:
 
 
 class EDFAnalysisSetupGUI:
-    """Second-stage EDF setup GUI."""
+    """Second-stage EDF/FIF setup GUI (legacy class name retained)."""
 
     def __init__(self, root: tk.Tk, edf_path: str):
         self.root = root
@@ -208,14 +224,14 @@ class EDFAnalysisSetupGUI:
         self.selected_stim_annotation_indices: list[int] = []
         self.baseline_annotation_display = tk.StringVar(value="No baseline annotation selected")
         self.stim_annotation_display = tk.StringVar(value="No stimulation annotations selected")
-        self.status = tk.StringVar(value="Loading EDF...")
+        self.status = tk.StringVar(value="Loading recording...")
 
         self._build_gui()
         self._load_edf()
 
     # ------------------------- GUI construction -------------------------
     def _build_gui(self) -> None:
-        self.root.title("EDF Analysis Setup")
+        self.root.title("EDF/FIF Analysis Setup")
         self.root.geometry("1000x780")
         self.root.minsize(900, 650)
 
@@ -255,7 +271,7 @@ class EDFAnalysisSetupGUI:
 
         title = ttk.Label(
             outer,
-            text=f"EDF analysis setup\n{self.edf_path}",
+            text=f"EDF/FIF analysis setup\n{self.edf_path}",
             font=("TkDefaultFont", 11, "bold"),
             justify=tk.LEFT,
         )
@@ -491,19 +507,19 @@ class EDFAnalysisSetupGUI:
             "The segment length controls frequency resolution and averaging; it is capped at each window's available duration."
         ), foreground="gray30", wraplength=900).pack(anchor=tk.W, pady=(4, 0), fill=tk.X)
 
-    # ------------------------- EDF loading -------------------------
+    # ------------------------- Recording loading -------------------------
     def _load_edf(self) -> None:
         try:
-            self.raw = mne.io.read_raw_edf(self.edf_path, preload=False, verbose="ERROR")
+            self.raw = read_raw_recording(self.edf_path)
         except Exception as exc:
-            self.status.set("Failed to load EDF")
-            messagebox.showerror("EDF load error", f"Could not load EDF file:\n{self.edf_path}\n\n{exc}")
+            self.status.set("Failed to load recording")
+            messagebox.showerror("Recording load error", f"Could not load recording:\n{self.edf_path}\n\n{exc}")
             return
 
         sfreq = self.raw.info["sfreq"]
         duration = self.raw.n_times / sfreq if sfreq else float("nan")
         msg = (
-            f"Loaded EDF: {len(self.raw.ch_names)} channels, "
+            f"Loaded recording: {len(self.raw.ch_names)} channels, "
             f"sampling rate {sfreq:g} Hz, duration {duration:.2f} s, "
             f"annotations {len(self.raw.annotations)}"
         )
@@ -518,7 +534,7 @@ class EDFAnalysisSetupGUI:
     # ------------------------- Helpers -------------------------
     def choose_channel(self) -> None:
         if self.raw is None:
-            messagebox.showwarning("No EDF", "EDF has not been loaded yet.")
+            messagebox.showwarning("No recording", "Recording has not been loaded yet.")
             return
 
         win = tk.Toplevel(self.root)
@@ -641,7 +657,7 @@ class EDFAnalysisSetupGUI:
             return []
         rows = []
         for i, ann in enumerate(self.raw.annotations):
-            rows.append((i, float(ann["onset"]), float(ann["duration"]), str(ann["description"])))
+            rows.append((i, (float(ann["onset"]) - float(self.raw.first_time)), float(ann["duration"]), str(ann["description"])))
         return rows
 
     def choose_baseline_annotation(self) -> None:
@@ -676,12 +692,12 @@ class EDFAnalysisSetupGUI:
         initial_indices: list[int] | None = None,
     ) -> list[int] | None:
         if self.raw is None:
-            messagebox.showwarning("No EDF", "EDF has not been loaded yet.")
+            messagebox.showwarning("No recording", "Recording has not been loaded yet.")
             return None
 
         rows = self._annotation_rows()
         if not rows:
-            messagebox.showwarning("No annotations", "This EDF has no annotations/event markers.")
+            messagebox.showwarning("No annotations", "This recording has no annotations/event markers.")
             return None
 
         win = tk.Toplevel(self.root)
@@ -824,7 +840,7 @@ class EDFAnalysisSetupGUI:
 
     def _get_annotation_by_index(self, idx: int) -> tuple[float, float, str]:
         ann = self.raw.annotations[idx]
-        return float(ann["onset"]), float(ann["duration"]), str(ann["description"])
+        return (float(ann["onset"]) - float(self.raw.first_time)), float(ann["duration"]), str(ann["description"])
 
     def _clip_window_to_data(self, start_s: float, stop_s: float) -> tuple[float, float]:
         sfreq = self.raw.info["sfreq"]
@@ -836,12 +852,12 @@ class EDFAnalysisSetupGUI:
 
     def _extract_preview_data(self, onset_s: float, window: tuple[float, float], channel: str | None = None) -> tuple[np.ndarray, np.ndarray, str]:
         if self.raw is None:
-            raise RuntimeError("EDF has not been loaded.")
+            raise RuntimeError("Recording has not been loaded.")
         ch = (channel or (self.selected_channels[0] if self.selected_channels else "")).strip()
         if not ch:
             raise RuntimeError("No channel selected.")
         if ch not in self.raw.ch_names:
-            raise RuntimeError(f"Selected channel not found in EDF: {ch}")
+            raise RuntimeError(f"Selected channel not found in recording: {ch}")
 
         low, high = self._get_bandpass() or (None, None)
         if low is None or high is None:
@@ -872,9 +888,9 @@ class EDFAnalysisSetupGUI:
     def _extract_raw_window_data(self, onset_s: float, window: tuple[float, float], channel: str) -> tuple[np.ndarray, np.ndarray, str]:
         """Extract an event window without applying the GUI bandpass filter."""
         if self.raw is None:
-            raise RuntimeError("EDF has not been loaded.")
+            raise RuntimeError("Recording has not been loaded.")
         if channel not in self.raw.ch_names:
-            raise RuntimeError(f"Selected channel not found in EDF: {channel}")
+            raise RuntimeError(f"Selected channel not found in recording: {channel}")
         tmin_rel, tmax_rel = window
         start_s, stop_s = self._clip_window_to_data(onset_s + tmin_rel, onset_s + tmax_rel)
         if stop_s <= start_s:
@@ -894,7 +910,7 @@ class EDFAnalysisSetupGUI:
 
     def _parse_rms_window_samples(self) -> int | None:
         if self.raw is None:
-            messagebox.showwarning("No EDF", "EDF has not been loaded yet.")
+            messagebox.showwarning("No recording", "Recording has not been loaded yet.")
             return None
         try:
             rms_ms = float(self.rms_window_ms.get())
@@ -962,7 +978,7 @@ class EDFAnalysisSetupGUI:
     def export_selected_raw_segments(self) -> None:
         """Export selected source tracings independently of analysis settings."""
         if self.raw is None:
-            messagebox.showwarning("No EDF", "Load an EDF file first.")
+            messagebox.showwarning("No recording", "Load a recording first.")
             return
         if not self.selected_channels:
             messagebox.showwarning("No channels", "Select channels in section 1 first.")
@@ -993,7 +1009,7 @@ class EDFAnalysisSetupGUI:
 
     def _require_two_emg_channels(self) -> list[str] | None:
         if self.raw is None:
-            messagebox.showwarning("No EDF", "EDF has not been loaded yet.")
+            messagebox.showwarning("No recording", "Recording has not been loaded yet.")
             return None
         if len(self.selected_channels) != 2:
             messagebox.showwarning("Exactly two EMG channels required", "Step 5b/5c requires exactly two anatomically opposing surface-EMG channels.")
@@ -1090,7 +1106,7 @@ class EDFAnalysisSetupGUI:
         self._show_figure(
             fig,
             subtitle,
-            window_title="EDF EMG co-contraction analysis",
+            window_title="EDF/FIF EMG co-contraction analysis",
             default_png_name=self._default_analysis_png_name("EMG_CCI", analysis_type="cocontraction"),
             replace_existing=False,
         )
@@ -1140,7 +1156,7 @@ class EDFAnalysisSetupGUI:
         self._show_figure(
             fig,
             subtitle,
-            window_title="EDF intermuscular coherence analysis",
+            window_title="EDF/FIF intermuscular coherence analysis",
             default_png_name=self._default_analysis_png_name("EMG_coherence", analysis_type="coherence"),
             replace_existing=False,
         )
@@ -1240,7 +1256,7 @@ class EDFAnalysisSetupGUI:
         self._show_figure(
             fig,
             subtitle,
-            window_title="EDF Welch spectral density analysis",
+            window_title="EDF/FIF Welch spectral density analysis",
             default_png_name=self._default_analysis_png_name("EMG", analysis_type="welch_psd"),
             replace_existing=False,
         )
@@ -1252,7 +1268,7 @@ class EDFAnalysisSetupGUI:
             messagebox.showerror("Missing dependency", f"Matplotlib is required for analysis figures:\n{MPL_IMPORT_ERROR}")
             return
         if self.raw is None:
-            messagebox.showwarning("No EDF", "EDF has not been loaded yet.")
+            messagebox.showwarning("No recording", "Recording has not been loaded yet.")
             return
         if not self.selected_channels:
             messagebox.showwarning("No channel selected", "Choose one or more channels of interest first.")
@@ -1316,7 +1332,7 @@ class EDFAnalysisSetupGUI:
             self._show_figure(
                 fig,
                 subtitle,
-                window_title=f"EDF signal analysis - {channel}",
+                window_title=f"EDF/FIF signal analysis - {channel}",
                 default_png_name=self._default_analysis_png_name(channel),
                 replace_existing=False,
             )
@@ -1501,7 +1517,7 @@ class EDFAnalysisSetupGUI:
         fig: Figure,
         title: str,
         *,
-        window_title: str = "EDF window preview",
+        window_title: str = "EDF/FIF window preview",
         default_png_name: str | None = None,
         replace_existing: bool = True,
     ) -> None:
@@ -1709,13 +1725,18 @@ class EDFAnalysisSetupGUI:
 
 
 def choose_edf_file() -> str | None:
-    """First GUI: choose EDF file."""
+    """First GUI: choose EDF/FIF file (legacy function name retained)."""
     root = tk.Tk()
     root.withdraw()
     root.update()
     path = filedialog.askopenfilename(
-        title="Choose EDF file",
-        filetypes=[("EDF files", "*.edf *.EDF"), ("All files", "*.*")],
+        title="Choose EDF or FIF file",
+        filetypes=[
+            ("EDF/FIF recordings", "*.edf *.EDF *.fif *.FIF *.fif.gz *.FIF.GZ"),
+            ("EDF files", "*.edf *.EDF"),
+            ("FIF files", "*.fif *.FIF *.fif.gz *.FIF.GZ"),
+            ("All files", "*.*"),
+        ],
     )
     root.destroy()
     return path or None
@@ -1731,7 +1752,7 @@ def main() -> int:
     try:
         edf_path = choose_edf_file()
         if not edf_path:
-            print("No EDF file selected. Exiting.")
+            print("No recording selected. Exiting.")
             return 0
 
         root = tk.Tk()
